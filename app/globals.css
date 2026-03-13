@@ -1,0 +1,42 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --radius: 0.8rem;
+  --background: 200 43% 98%;
+  --foreground: 215 45% 10%;
+  --card: 0 0% 100%;
+  --card-foreground: 215 42% 12%;
+  --muted: 204 30% 93%;
+  --muted-foreground: 214 16% 40%;
+  --primary: 183 77% 32%;
+  --primary-foreground: 0 0% 100%;
+  --border: 210 30% 86%;
+  --success: 145 63% 42%;
+  --warning: 35 90% 52%;
+  --danger: 7 77% 56%;
+}
+
+* {
+  border-color: hsl(var(--border));
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  background:
+    radial-gradient(circle at top left, rgba(40, 173, 190, 0.14), transparent 36%),
+    radial-gradient(circle at top right, rgba(15, 115, 97, 0.2), transparent 35%),
+    linear-gradient(180deg, #f9fdff 0%, #eef7fb 60%, #edf4f8 100%);
+  color: hsl(var(--foreground));
+}
+
+.glass {
+  background: rgba(255, 255, 255, 0.92);
+}
