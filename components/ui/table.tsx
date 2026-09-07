@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 
 export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTableElement>) {
   return (
-    <div className="overflow-auto rounded-md border border-border">
+    <div className="min-w-0 overflow-auto rounded-md border border-border">
       <table className={cn("w-full border-collapse text-sm", className)} {...props} />
     </div>
   );
@@ -23,9 +23,9 @@ export function TR({ className, ...props }: React.HTMLAttributes<HTMLTableRowEle
 }
 
 export function TH({ className, ...props }: React.ThHTMLAttributes<HTMLTableCellElement>) {
-  return <th className={cn("px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide", className)} {...props} />;
+  return <th className={cn("px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide [overflow-wrap:anywhere]", className)} {...props} />;
 }
 
 export function TD({ className, ...props }: React.TdHTMLAttributes<HTMLTableCellElement>) {
-  return <td className={cn("px-3 py-2 align-top text-sm", className)} {...props} />;
+  return <td className={cn("px-3 py-2 align-top text-sm [overflow-wrap:anywhere]", className)} {...props} />;
 }

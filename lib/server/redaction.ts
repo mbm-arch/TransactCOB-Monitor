@@ -1,19 +1,32 @@
 const EXACT_SECRET_KEYS = new Set([
-  "password",
+  "access_token",
+  "api_key",
+  "apikey",
   "authorization",
-  "token",
   "basic_pass",
-  "tafj_pass"
+  "bearer",
+  "cookie",
+  "dbtools_pass",
+  "password",
+  "refresh_token",
+  "secret",
+  "session",
+  "set-cookie",
+  "tafj_pass",
+  "token"
 ]);
 
 function isSensitiveKey(key: string): boolean {
   if (EXACT_SECRET_KEYS.has(key)) {
     return true;
   }
+  if (key.includes("authorization") || key.includes("credential") || key.includes("secret")) {
+    return true;
+  }
   if (key.includes("password") || key.includes("passwd")) {
     return true;
   }
-  if (key.endsWith("_pass") || key.endsWith("_password")) {
+  if (key.endsWith("_pass") || key.endsWith("_password") || key.endsWith("_token")) {
     return true;
   }
   return false;
@@ -37,6 +50,14 @@ function redactOfsRequest(value: string): string {
   return segments.join(",");
 }
 
+function redactSensitiveText(value: string): string {
+  return value
+    .replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=._-]+/gi, "$1***REDACTED***")
+    .replace(/(Authorization:\s*Bearer\s+)[A-Za-z0-9+/=._-]+/gi, "$1***REDACTED***")
+    .replace(/([?&](?:password|passwd|token|secret|api_key|apikey)=)[^&\s]+/gi, "$1***REDACTED***")
+    .replace(/(-p\s+)([^\s]+)/gi, "$1******");
+}
+
 export function redactSensitive(input: unknown): unknown {
   if (input === null || input === undefined) {
     return input;
@@ -58,6 +79,10 @@ export function redactSensitive(input: unknown): unknown {
       result[key] = shouldRedact ? "***REDACTED***" : redactSensitive(value);
     }
     return result;
+  }
+
+  if (typeof input === "string") {
+    return redactSensitiveText(input);
   }
 
   return input;

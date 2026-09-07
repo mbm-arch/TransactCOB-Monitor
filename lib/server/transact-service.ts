@@ -9,16 +9,24 @@ import {
   demoNau
 } from "@/lib/demo-data";
 import { normalizeDateCompact } from "@/lib/date-utils";
+import { readCatalogs } from "@/lib/server/catalog-store";
 import { shouldUseDemoMode, getEnv } from "@/lib/server/env";
 import { HttpError, externalRequest } from "@/lib/server/http-client";
 import {
+  IRF_ENDPOINT_DEFINITIONS,
+  META_APIS_PATH,
+  getIrfApiResolution,
+  resolveIrfPath
+} from "@/lib/server/irf-api-resolver";
+import {
   parseLocalAgentStatus,
+  parseLocalUnauthRecords,
   parseCobServiceMetrics,
   parseCobStageMetrics,
   parseDates,
   parseErrorDetail,
   parseErrorList,
-  parseNau
+  parseOfsFunctionalError
 } from "@/lib/server/parsers";
 import type {
   AgentStatusResponse,
@@ -33,8 +41,8 @@ import type {
   UnknownRecord
 } from "@/lib/types";
 
-const NAU_BASE_PATH = "/irf-provider-container/api/v1.0.0/holdings/accounts/unapprovedAAActivites";
-const NAU_DEFAULT_PAGE_SIZE = 99;
+type DeploymentMode = "STANDALONE" | "CLOUD";
+
 export const NAU_OFS_PATH = "/TAFJRestServices/resources/ofs";
 const DEFAULT_TAFJEE_EXECUTE_DASHBOARD_PATH = "/TAFJEE/xhtml/execute/dashboard.xhtml";
 const DEFAULT_TAFJEE_DBTOOLS_DASHBOARD_PATH = "/TAFJEE/xhtml/dbtools/dashboard.xhtml";
@@ -48,6 +56,7 @@ const DBTOOLS_PRESET_COMMANDS: Record<DbtoolsPresetId, string> = {
   elastic: "CLEAR-FILE F.EB.ELASTIC.CLEANUP"
 };
 const TAFJEE_EXECUTE_TIMEOUT_MS = 20000;
+const MAX_WORKLOAD_AGENTS_REQUIRED = 20;
 
 function normalizeAbsolutePath(value: string): string {
   if (/^https?:\/\//i.test(value)) {
@@ -312,18 +321,16 @@ function extractInputNameById(html: string, inputId: string): string | null {
   return null;
 }
 
-function buildNauPath(pageSize?: number): string {
-  if (!pageSize || pageSize <= 0) {
-    return NAU_BASE_PATH;
+function isNoRecordsSelectionError(error: unknown): error is HttpError {
+  if (!(error instanceof HttpError) || error.status !== 404) {
+    return false;
   }
-  return `${NAU_BASE_PATH}?page_start=1&page_size=${pageSize}`;
-}
 
-function roundPageSizeToHundreds(totalSize: number): number {
-  if (totalSize <= NAU_DEFAULT_PAGE_SIZE) {
-    return NAU_DEFAULT_PAGE_SIZE;
-  }
-  return Math.ceil(totalSize / 100) * 100;
+  const payload = error.payload && typeof error.payload === "object" ? (error.payload as UnknownRecord) : {};
+  const businessError = payload.error && typeof payload.error === "object" ? (payload.error as UnknownRecord) : {};
+  const code = typeof businessError.code === "string" ? businessError.code : "";
+  const message = typeof businessError.message === "string" ? businessError.message : "";
+  return code === "TGVCP-007" || /no records were found/i.test(message);
 }
 
 export async function getCobState(): Promise<CobState> {
@@ -331,14 +338,18 @@ export async function getCobState(): Promise<CobState> {
     return demoCobState();
   }
 
+  const [statusPath, stagesPath] = await Promise.all([
+    resolveIrfPath("cobStatus"),
+    resolveIrfPath("cobStages")
+  ]);
   const [statusPayload, stagesPayload] = await Promise.all([
     externalRequest<UnknownRecord>({
       service: "irf",
-      path: "/irf-provider-container/api/v2.2.0/system/metrics/closeOfBusiness/status"
+      path: statusPath
     }),
     externalRequest<UnknownRecord>({
       service: "irf",
-      path: "/irf-provider-container/api/v2.2.0/system/metrics/closeOfBusiness/stages/status"
+      path: stagesPath
     })
   ]);
 
@@ -375,7 +386,7 @@ export async function getDates(companyId: string): Promise<DatesResponse> {
   }
   const payload = await externalRequest({
     service: "irf",
-    path: `/irf-provider-container/api/v1.0.0/reference/dates/${encodeURIComponent(companyId)}`
+    path: await resolveIrfPath("dates", { companyId })
   });
   return parseDates(companyId, payload);
 }
@@ -387,12 +398,18 @@ export async function getErrors(
   if (shouldUseDemoMode()) {
     return demoErrors(companyId, businessClosureDate);
   }
-  const payload = await externalRequest({
-    service: "irf",
-    path: `/irf-provider-container/api/v2.2.0/system/companies/${encodeURIComponent(
-      companyId
-    )}/errorMessages?businessClosureDate=${encodeURIComponent(businessClosureDate)}`
-  });
+  let payload: unknown;
+  try {
+    payload = await externalRequest({
+      service: "irf",
+      path: await resolveIrfPath("eodErrorMessages", { companyId }, { businessClosureDate })
+    });
+  } catch (error) {
+    if (!isNoRecordsSelectionError(error)) {
+      throw error;
+    }
+    payload = error.payload;
+  }
   return parseErrorList(companyId, businessClosureDate, payload);
 }
 
@@ -402,9 +419,7 @@ export async function getErrorDetail(errorDetailId: string): Promise<EbEodErrorD
   }
   const payload = await externalRequest({
     service: "irf",
-    path: `/irf-provider-container/api/v2.2.0/system/companies/${encodeURIComponent(
-      errorDetailId
-    )}/errorMessages`
+    path: await resolveIrfPath("eodErrorMessages", { companyId: errorDetailId })
   });
   return parseErrorDetail(errorDetailId, payload);
 }
@@ -460,9 +475,7 @@ export async function resolveError(
     : await externalRequest<UnknownRecord>({
         service: "irf",
         method: "PUT",
-        path: `/irf-provider-container/api/v2.2.0/system/companies/${encodeURIComponent(
-          errorDetailId
-        )}/errorMessages`,
+        path: await resolveIrfPath("eodErrorMessagesUpdate", { errorDetailId }),
         body: requestBody
       });
 
@@ -479,27 +492,24 @@ export async function getNau(): Promise<NauResponse> {
   if (shouldUseDemoMode()) {
     return demoNau();
   }
-  const initialPayload = await externalRequest<UnknownRecord>({
-    service: "irf",
-    path: buildNauPath()
-  });
-  const initialParsed = parseNau(initialPayload);
-  const totalSize = initialParsed.totalSize ?? initialParsed.count;
-  const currentPageSize = initialParsed.pageSize ?? NAU_DEFAULT_PAGE_SIZE;
-
-  if (totalSize > NAU_DEFAULT_PAGE_SIZE) {
-    const roundedPageSize = roundPageSizeToHundreds(totalSize);
-    const hasPartialPage = initialParsed.count < totalSize || currentPageSize < roundedPageSize;
-    if (hasPartialPage) {
-      const expandedPayload = await externalRequest<UnknownRecord>({
-        service: "irf",
-        path: buildNauPath(roundedPageSize)
-      });
-      return parseNau(expandedPayload);
-    }
+  const env = getEnv();
+  const enquiryName = env.UNAUTH_RECORDS_ENQUIRY || "LOCAL.UNAUTH.RECORDS";
+  const ofsUser = env.TAFJ_USER;
+  const ofsPass = env.TAFJ_PASS;
+  if (!ofsUser || !ofsPass) {
+    throw new Error(`TAFJ_USER / TAFJ_PASS are required for ${enquiryName} OFS query.`);
   }
-
-  return initialParsed;
+  const ofsRequest = `ENQUIRY.SELECT,,${ofsUser}/${ofsPass},${enquiryName}`;
+  const raw = await externalRequest<UnknownRecord>({
+    service: "tafj",
+    method: "POST",
+    path: NAU_OFS_PATH,
+    body: { ofsRequest }
+  });
+  return parseLocalUnauthRecords({
+    ...raw,
+    ofsRequest
+  });
 }
 
 export async function processNau(aaActivityId: string): Promise<{
@@ -578,6 +588,17 @@ export async function getAgentStatus(): Promise<AgentStatusResponse> {
     path: NAU_OFS_PATH,
     body: { ofsRequest }
   });
+  const ofsError = parseOfsFunctionalError(raw);
+  if (ofsError) {
+    throw new HttpError(ofsError.message, 502, {
+      error: {
+        message: ofsError.message
+      },
+      enquiryName,
+      ofsResponse: ofsError.ofsResponse,
+      raw
+    });
+  }
   const parsed = parseLocalAgentStatus(raw);
 
   return {
@@ -613,7 +634,7 @@ export async function executeTafjeeCommand(command: string): Promise<TafjeeExecu
         "javax.faces.ViewState": "DEMO_VIEW_STATE"
       },
       message: "DEMO: command submitted",
-      logFileName: "C:\\Temenos\\Temenos\\R24\\Env\\Slot01\\Products\\TAFJ\\Default\\log\\trun.log",
+      logFileName: "demo/logs/trun.log",
       logEntries: [`DEMO ${trimmedCommand}`],
       partialResponse: "<partial-response />",
       updatedAt: new Date().toISOString()
@@ -880,7 +901,8 @@ export async function operateTsa(
     return {
       requestBody: {
         body: {
-          jobOperation: operation
+          jobOperation: operation,
+          jobProfileId: ""
         }
       },
       response: {
@@ -894,14 +916,15 @@ export async function operateTsa(
 
   const requestBody: UnknownRecord = {
     body: {
-      jobOperation: operation
+      jobOperation: operation,
+      jobProfileId: ""
     }
   };
 
   const response = await externalRequest<UnknownRecord>({
     service: "irf",
     method: "PUT",
-    path: `/irf-provider-container/api/v1.0.0/system/tsaservice/${encodeURIComponent(serviceId)}/jobs`,
+    path: await resolveIrfPath("tsaOperate", { serviceId }),
     body: requestBody
   });
 
@@ -932,7 +955,7 @@ export async function getTsaStatus(serviceId: string): Promise<UnknownRecord> {
 
   return externalRequest({
     service: "irf",
-    path: `/irf-provider-container/api/v2.0.0/system/services/${encodeURIComponent(serviceId)}`
+    path: await resolveIrfPath("tsaService", { serviceId })
   });
 }
 
@@ -946,310 +969,155 @@ export async function getTsaInfo(serviceId: string): Promise<UnknownRecord> {
 
   return externalRequest({
     service: "irf",
-    path: `/irf-provider-container/api/v2.0.0/system/services/${encodeURIComponent(serviceId)}`
+    path: await resolveIrfPath("tsaService", { serviceId })
   });
 }
 
-const META_APIS_PATH = "/irf-provider-container/api/v1.0.0/meta/apis";
-
-type HealthDefinition = {
-  name: string;
-  method: "GET" | "PUT";
-  path: string;
-};
-
-const HEALTH_ENDPOINT_DEFINITIONS: HealthDefinition[] = [
-  {
-    name: "GET /irf-provider-container/api/v{version}/system/metrics/closeOfBusiness/status",
-    method: "GET",
-    path: "/irf-provider-container/api/v{version}/system/metrics/closeOfBusiness/status"
-  },
-  {
-    name: "GET /irf-provider-container/api/v{version}/system/metrics/closeOfBusiness/stages/status",
-    method: "GET",
-    path: "/irf-provider-container/api/v{version}/system/metrics/closeOfBusiness/stages/status"
-  },
-  {
-    name: "GET /irf-provider-container/api/v{version}/reference/dates/{companyId} (DATES)",
-    method: "GET",
-    path: "/irf-provider-container/api/v{version}/reference/dates/{companyId}"
-  },
-  {
-    name: "GET /irf-provider-container/api/v{version}/system/companies/{companyId}/errorMessages",
-    method: "GET",
-    path: "/irf-provider-container/api/v{version}/system/companies/{companyId}/errorMessages"
-  },
-  {
-    name: "PUT /irf-provider-container/api/v{version}/system/companies/{errorDetailId}/errorMessages",
-    method: "PUT",
-    path: "/irf-provider-container/api/v{version}/system/companies/{errorDetailId}/errorMessages"
-  },
-  {
-    name: "GET /irf-provider-container/api/v{version}/holdings/accounts/unapprovedAAActivites",
-    method: "GET",
-    path: "/irf-provider-container/api/v{version}/holdings/accounts/unapprovedAAActivites"
-  },
-  {
-    name: "GET /irf-provider-container/api/v{version}/system/services/{serviceId}",
-    method: "GET",
-    path: "/irf-provider-container/api/v{version}/system/services/{serviceId}"
-  },
-  {
-    name: "PUT /irf-provider-container/api/v{version}/system/tsaservice/{serviceId}/jobs",
-    method: "PUT",
-    path: "/irf-provider-container/api/v{version}/system/tsaservice/{serviceId}/jobs"
+export function normalizeAgentsRequired(value: string | number): string {
+  const text = String(value).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error("TSA.WORKLOAD requires an integer agents value.");
   }
-];
-
-const KNOWN_HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
-
-type MetaApiCandidate = {
-  method?: string;
-  path: string;
-};
-
-function normalizeMethod(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error("TSA.WORKLOAD requires an integer greater than or equal to 1.");
   }
-  const normalized = value.trim().toUpperCase();
-  return KNOWN_HTTP_METHODS.has(normalized) ? normalized : undefined;
+  if (parsed > MAX_WORKLOAD_AGENTS_REQUIRED) {
+    throw new Error(`TSA.WORKLOAD agentsRequired must be <= ${MAX_WORKLOAD_AGENTS_REQUIRED}.`);
+  }
+  return String(parsed);
 }
 
-function normalizeCandidatePath(value: string): string | null {
-  let normalized = value.trim();
-  if (!normalized) {
-    return null;
-  }
-
-  const methodPathMatch = normalized.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(.+)$/i);
-  if (methodPathMatch) {
-    normalized = methodPathMatch[2].trim();
-  }
-
-  if (/^https?:\/\//i.test(normalized)) {
-    try {
-      const parsed = new URL(normalized);
-      normalized = `${parsed.pathname}${parsed.search}`;
-    } catch {
-      return null;
-    }
-  }
-
-  try {
-    normalized = decodeURIComponent(normalized);
-  } catch {
-    // Ignore decode errors and keep raw path.
-  }
-
-  const lower = normalized.toLowerCase();
-  const hasIrfPrefix = lower.includes("/irf-provider-container/api/");
-  const hasVersionedUri = /\/v\d+\.\d+\.\d+\//i.test(normalized);
-  return hasIrfPrefix || hasVersionedUri ? normalized : null;
-}
-
-function stripIrfApiPrefix(path: string): string {
-  const marker = "/irf-provider-container/api";
-  const lower = path.toLowerCase();
-  const markerIndex = lower.indexOf(marker);
-  if (markerIndex < 0) {
-    return path.startsWith("/") ? path : `/${path}`;
-  }
-  const stripped = path.slice(markerIndex + marker.length);
-  return stripped.startsWith("/") ? stripped : `/${stripped}`;
-}
-
-function normalizePathForMatch(path: string): string {
-  let normalized = normalizeCandidatePath(path) ?? path.trim();
-  normalized = stripIrfApiPrefix(normalized);
-  const queryIndex = normalized.indexOf("?");
-  if (queryIndex >= 0) {
-    normalized = normalized.slice(0, queryIndex);
-  }
-  normalized = normalized.replace(/\/+$/, "");
-  normalized = normalized
-    .replace(/v%7B[^/]+%7D/gi, ":param")
-    .replace(/v\{[^/]+\}/g, ":param")
-    .replace(/%7B[^/]+%7D/gi, ":param")
-    .replace(/\{[^/]+\}/g, ":param")
-    .replace(/:[^/]+/g, ":param");
-  return normalized.toLowerCase();
-}
-
-function matchPathSegments(leftPath: string, rightPath: string): boolean {
-  const leftSegments = leftPath.split("/").filter(Boolean);
-  const rightSegments = rightPath.split("/").filter(Boolean);
-  if (leftSegments.length !== rightSegments.length) {
-    return false;
-  }
-
-  for (let index = 0; index < leftSegments.length; index += 1) {
-    const left = leftSegments[index];
-    const right = rightSegments[index];
-    if (left === right || left === ":param" || right === ":param") {
-      continue;
-    }
-    return false;
-  }
-
-  return true;
-}
-
-function isMetaMatch(definition: HealthDefinition, candidate: MetaApiCandidate): boolean {
-  if (candidate.method && candidate.method !== definition.method) {
-    return false;
-  }
-  return matchPathSegments(normalizePathForMatch(definition.path), normalizePathForMatch(candidate.path));
-}
-
-type ParsedApiVersion = {
-  major: number;
-  minor: number;
-  patch: number;
-  label: string;
-};
-
-function parseApiVersion(path: string): ParsedApiVersion | null {
-  const normalizedPath = normalizeCandidatePath(path) ?? path;
-  const match = normalizedPath.match(/\/v(\d+)\.(\d+)\.(\d+)(?=\/|$)/i);
-  if (!match) {
-    return null;
-  }
-
-  const major = Number(match[1]);
-  const minor = Number(match[2]);
-  const patch = Number(match[3]);
-  if (![major, minor, patch].every((value) => Number.isFinite(value) && value >= 0)) {
-    return null;
+export function buildWorkProfileAgentsRequestBody(
+  agentsRequired: string | number,
+  deploymentMode: DeploymentMode
+): UnknownRecord {
+  const agents = normalizeAgentsRequired(agentsRequired);
+  if (deploymentMode === "CLOUD") {
+    return {
+      body: {
+        agentsRequired: agents,
+        elasticity: [
+          {
+            elasticTotal: agents,
+            elasticMinimum: agents,
+            elasticMaximum: agents
+          }
+        ]
+      }
+    };
   }
 
   return {
-    major,
-    minor,
-    patch,
-    label: `v${major}.${minor}.${patch}`
+    body: {
+      agentsRequired: agents
+    }
   };
 }
 
-function compareApiVersion(left: ParsedApiVersion | null, right: ParsedApiVersion | null): number {
-  if (!left && !right) {
-    return 0;
+async function requireWorkProfileFromCatalog(
+  workProfileId: string,
+  catalogs: Awaited<ReturnType<typeof readCatalogs>>
+): Promise<void> {
+  if (catalogs.workProfileError) {
+    throw new Error(catalogs.workProfileError);
   }
-  if (!left || !right) {
-    return left ? 1 : -1;
+  if (!catalogs.workProfiles.includes(workProfileId)) {
+    throw new Error(`El workProfileId ${workProfileId} no existe en el catalogo de perfiles de carga.`);
   }
-
-  const leftVersion = left;
-  const rightVersion = right;
-
-  if (leftVersion.major !== rightVersion.major) {
-    return leftVersion.major - rightVersion.major;
-  }
-  if (leftVersion.minor !== rightVersion.minor) {
-    return leftVersion.minor - rightVersion.minor;
-  }
-  return leftVersion.patch - rightVersion.patch;
 }
 
-function pickBestMetaMatch(
-  definition: HealthDefinition,
-  candidates: MetaApiCandidate[]
-): {
-  candidate: MetaApiCandidate;
-  version: ParsedApiVersion | null;
-} | null {
-  const matching = candidates.filter((candidate) => isMetaMatch(definition, candidate));
-  if (matching.length === 0) {
-    return null;
+export async function getWorkProfile(workProfileId: string): Promise<{
+  workProfileId: string;
+  requestPath: string;
+  response: UnknownRecord;
+  updatedAt: string;
+}> {
+  const normalizedWorkProfileId = workProfileId.trim();
+  if (!normalizedWorkProfileId) {
+    throw new Error("workProfileId is required.");
   }
+  const catalogs = await readCatalogs();
+  await requireWorkProfileFromCatalog(normalizedWorkProfileId, catalogs);
 
-  let bestCandidate = matching[0];
-  let bestVersion = parseApiVersion(bestCandidate.path);
-
-  for (let index = 1; index < matching.length; index += 1) {
-    const currentCandidate = matching[index];
-    const currentVersion = parseApiVersion(currentCandidate.path);
-    if (compareApiVersion(currentVersion, bestVersion) > 0) {
-      bestCandidate = currentCandidate;
-      bestVersion = currentVersion;
-    }
-  }
+  const requestPath = shouldUseDemoMode()
+    ? "/irf-provider-container/api/v{latest}/system/services/workProfiles/{workProfileId}"
+    : await resolveIrfPath("workProfile", { workProfileId: normalizedWorkProfileId });
+  const response = shouldUseDemoMode()
+    ? ({
+        workProfileId: normalizedWorkProfileId,
+        body: {
+          agentsRequired: "1"
+        },
+        mode: "DEMO"
+      } as UnknownRecord)
+    : await externalRequest<UnknownRecord>({
+        service: "irf",
+        path: requestPath
+      });
 
   return {
-    candidate: bestCandidate,
-    version: bestVersion
+    workProfileId: normalizedWorkProfileId,
+    requestPath,
+    response,
+    updatedAt: new Date().toISOString()
   };
 }
 
-function extractMetaApiCandidates(payload: unknown): MetaApiCandidate[] {
-  const candidates: MetaApiCandidate[] = [];
-  const seen = new Set<string>();
+export async function updateWorkProfileAgents(
+  workProfileId: string,
+  agentsRequired: string | number
+): Promise<{
+  workProfileId: string;
+  agentsRequired: string;
+  deploymentMode: DeploymentMode;
+  endpointId: "workProfileUpdate" | "workProfileElasticityUpdate";
+  requestPath: string;
+  requestBody: UnknownRecord;
+  response: UnknownRecord;
+  updatedAt: string;
+}> {
+  const normalizedWorkProfileId = workProfileId.trim();
+  if (!normalizedWorkProfileId) {
+    throw new Error("workProfileId is required.");
+  }
 
-  const pushCandidate = (method: unknown, path: string): void => {
-    const normalizedPath = normalizeCandidatePath(path);
-    if (!normalizedPath) {
-      return;
-    }
-    const normalizedMethod = normalizeMethod(method);
-    const key = `${normalizedMethod ?? "*"} ${normalizedPath}`;
-    if (seen.has(key)) {
-      return;
-    }
-    seen.add(key);
-    candidates.push({
-      method: normalizedMethod,
-      path: normalizedPath
-    });
+  const agents = normalizeAgentsRequired(agentsRequired);
+  const catalogs = await readCatalogs();
+  await requireWorkProfileFromCatalog(normalizedWorkProfileId, catalogs);
+  const deploymentMode: DeploymentMode = shouldUseDemoMode() ? "STANDALONE" : catalogs.deploymentMode;
+  const endpointId = deploymentMode === "CLOUD" ? "workProfileElasticityUpdate" : "workProfileUpdate";
+  const requestBody = buildWorkProfileAgentsRequestBody(agents, deploymentMode);
+  const requestPath = shouldUseDemoMode()
+    ? endpointId === "workProfileElasticityUpdate"
+      ? "/irf-provider-container/api/v{latest}/system/services/workProfiles/{workProfileId}/elasticity"
+      : "/irf-provider-container/api/v{latest}/system/services/workProfiles/{workProfileId}"
+    : await resolveIrfPath(endpointId, { workProfileId: normalizedWorkProfileId });
+  const response = shouldUseDemoMode()
+    ? ({
+        ok: true,
+        mode: "DEMO",
+        workProfileId: normalizedWorkProfileId,
+        agentsRequired: agents,
+        deploymentMode
+      } as UnknownRecord)
+    : await externalRequest<UnknownRecord>({
+        service: "irf",
+        method: "PUT",
+        path: requestPath,
+        body: requestBody
+      });
+
+  return {
+    workProfileId: normalizedWorkProfileId,
+    agentsRequired: agents,
+    deploymentMode,
+    endpointId,
+    requestPath,
+    requestBody,
+    response,
+    updatedAt: new Date().toISOString()
   };
-
-  const visit = (value: unknown): void => {
-    if (typeof value === "string") {
-      const methodPathMatch = value.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(.+)$/i);
-      if (methodPathMatch) {
-        pushCandidate(methodPathMatch[1], methodPathMatch[2]);
-      } else {
-        pushCandidate(undefined, value);
-      }
-      return;
-    }
-
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        visit(item);
-      }
-      return;
-    }
-
-    if (!value || typeof value !== "object") {
-      return;
-    }
-
-    const record = value as Record<string, unknown>;
-    const method = normalizeMethod(record.method ?? record.httpMethod ?? record.verb ?? record.operation);
-    const directPathFields = [
-      record.path,
-      record.endpoint,
-      record.uri,
-      record.url,
-      record.resourcePath,
-      record.apiPath,
-      record.resource,
-      record.name
-    ];
-
-    for (const fieldValue of directPathFields) {
-      if (typeof fieldValue === "string") {
-        pushCandidate(method, fieldValue);
-      }
-    }
-
-    for (const nestedValue of Object.values(record)) {
-      visit(nestedValue);
-    }
-  };
-
-  visit(payload);
-  return candidates;
 }
 
 export async function getHealth(): Promise<HealthResponse> {
@@ -1261,30 +1129,20 @@ export async function getHealth(): Promise<HealthResponse> {
   const started = Date.now();
 
   try {
-    const metaPayload = await externalRequest<UnknownRecord>({
-      service: "irf",
-      path: META_APIS_PATH
-    });
+    const resolution = await getIrfApiResolution({ forceRefresh: true });
     const latencyMs = Date.now() - started;
-    const candidates = extractMetaApiCandidates(metaPayload);
-
-    const endpoints: HealthResponse["endpoints"] = HEALTH_ENDPOINT_DEFINITIONS.map((definition) => {
-      const matched = pickBestMetaMatch(definition, candidates);
-      const found = Boolean(matched);
-      const versionSuffix = matched?.version ? ` (${matched.version.label})` : "";
-      return {
-        name: definition.name,
-        ok: found,
-        latencyMs,
-        status: found ? 200 : 404,
-        message: found ? `OK${versionSuffix}` : "NOT FOUND IN /meta/apis"
-      };
-    });
 
     return {
-      checkedAt: new Date().toISOString(),
+      checkedAt: resolution.checkedAt,
       authMode: env.AUTH_MODE,
-      endpoints
+      endpoints: resolution.endpoints.map((endpoint) => ({
+        name: endpoint.definition.name,
+        ok: endpoint.ok,
+        latencyMs,
+        status: endpoint.ok ? 200 : 404,
+        message: endpoint.message,
+        optional: endpoint.definition.optional
+      }))
     };
   } catch (error) {
     const latencyMs = Date.now() - started;
@@ -1294,12 +1152,13 @@ export async function getHealth(): Promise<HealthResponse> {
         : 500;
     const reason = error instanceof Error ? error.message : "Failed";
     const failureMessage = `FAILED: ${META_APIS_PATH} -> ${reason}`;
-    const endpoints: HealthResponse["endpoints"] = HEALTH_ENDPOINT_DEFINITIONS.map((definition) => ({
+    const endpoints: HealthResponse["endpoints"] = IRF_ENDPOINT_DEFINITIONS.map((definition) => ({
       name: definition.name,
       ok: false,
       latencyMs,
       status,
-      message: failureMessage
+      message: failureMessage,
+      optional: definition.optional
     }));
 
     return {
@@ -1308,5 +1167,4 @@ export async function getHealth(): Promise<HealthResponse> {
       endpoints
     };
   }
-
 }

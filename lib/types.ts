@@ -167,6 +167,7 @@ export type HealthEndpoint = {
   latencyMs: number;
   status: number;
   message: string;
+  optional?: boolean;
 };
 
 export type HealthResponse = {

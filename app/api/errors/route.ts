@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import { getErrors } from "@/lib/server/transact-service";
 import { fail, fromCaught, ok } from "@/lib/server/http-response";
+import { resolveIrfPath } from "@/lib/server/irf-api-resolver";
 import { traceStep } from "@/lib/server/trace";
 
 export const runtime = "nodejs";
@@ -25,9 +26,11 @@ export async function GET(request: Request) {
     }
 
     const payload = await getErrors(parsed.data.companyId, parsed.data.businessClosureDate);
-    const path = `/irf-provider-container/api/v2.2.0/system/companies/${encodeURIComponent(
-      parsed.data.companyId
-    )}/errorMessages?businessClosureDate=${encodeURIComponent(parsed.data.businessClosureDate)}`;
+    const path = await resolveIrfPath(
+      "eodErrorMessages",
+      { companyId: parsed.data.companyId },
+      { businessClosureDate: parsed.data.businessClosureDate }
+    );
     return ok({
       ...payload,
       _trace: [

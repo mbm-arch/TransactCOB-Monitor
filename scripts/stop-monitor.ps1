@@ -30,20 +30,20 @@ if (Test-Path $pidFile) {
     $pidValue = [int]$pidRaw
     $proc = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
     if ($proc) {
-      Write-Step "Deteniendo monitor por PID $pidValue..."
+      Write-Step "Stopping monitor by PID $pidValue..."
       Stop-Process -Id $pidValue -Force -ErrorAction SilentlyContinue
       $stopped = $true
-      Write-Ok "Proceso detenido."
+      Write-Ok "Process stopped."
     } else {
-      Write-WarnMsg "PID $pidValue no esta activo."
+      Write-WarnMsg "PID $pidValue is not active."
     }
   } else {
-    Write-WarnMsg "Archivo PID invalido."
+    Write-WarnMsg "Invalid PID file."
   }
   Remove-Item -Force $pidFile -ErrorAction SilentlyContinue
 }
 
-# Fallback: busca proceso node con next start para este repo y puerto.
+# Fallback: find a node process running next start for this repository and port.
 $rootPath = (Resolve-Path $projectRoot).Path
 $rootPattern = [regex]::Escape($rootPath)
 $portPattern = "(^|\s)-p\s+$Port(\s|$)"
@@ -56,15 +56,15 @@ $fallback = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-
 }
 
 foreach ($item in $fallback) {
-  Write-Step "Deteniendo proceso residual PID $($item.ProcessId)..."
+  Write-Step "Stopping residual process PID $($item.ProcessId)..."
   Stop-Process -Id $item.ProcessId -Force -ErrorAction SilentlyContinue
   $stopped = $true
 }
 
 if ($stopped) {
-  Write-Ok "Monitor detenido."
+  Write-Ok "Monitor stopped."
   exit 0
 }
 
-Write-WarnMsg "No se encontro un proceso activo del monitor."
+Write-WarnMsg "No active monitor process was found."
 exit 0

@@ -2,17 +2,22 @@ import { z } from "zod";
 
 import { appendAuditEntry } from "@/lib/server/audit-store";
 import { fromCaught, ok, fail } from "@/lib/server/http-response";
+import { resolveIrfPath } from "@/lib/server/irf-api-resolver";
 import { getCobState, getTsaStatus, operateTsa } from "@/lib/server/transact-service";
 import { traceStep } from "@/lib/server/trace";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const MAX_ID_LENGTH = 160;
+const MAX_ACTOR_LENGTH = 80;
+const MAX_COMMENT_LENGTH = 500;
+
 const bodySchema = z.object({
-  serviceId: z.string().min(1),
+  serviceId: z.string().trim().min(1).max(MAX_ID_LENGTH),
   operation: z.enum(["START", "STOP", "AUTO"]),
-  actor: z.string().min(1),
-  comment: z.string().min(3)
+  actor: z.string().trim().min(1).max(MAX_ACTOR_LENGTH),
+  comment: z.string().trim().min(3).max(MAX_COMMENT_LENGTH)
 });
 
 export async function POST(request: Request) {
@@ -24,10 +29,13 @@ export async function POST(request: Request) {
 
     const operation = await operateTsa(parsed.data.serviceId, parsed.data.operation);
     const status = await getTsaStatus(parsed.data.serviceId);
-    const statusPath = `/irf-provider-container/api/v2.0.0/system/services/${encodeURIComponent(
-      parsed.data.serviceId
-    )}`;
+    const statusPath = await resolveIrfPath("tsaService", { serviceId: parsed.data.serviceId });
     const cob = await getCobState();
+    const [servicePath, cobStatusPath, cobStagesPath] = await Promise.all([
+      resolveIrfPath("tsaOperate", { serviceId: parsed.data.serviceId }),
+      resolveIrfPath("cobStatus"),
+      resolveIrfPath("cobStages")
+    ]);
 
     await appendAuditEntry({
       domain: "TSA",
@@ -45,10 +53,6 @@ export async function POST(request: Request) {
         status
       }
     });
-
-    const servicePath = `/irf-provider-container/api/v1.0.0/system/tsaservice/${encodeURIComponent(
-      parsed.data.serviceId
-    )}/jobs`;
 
     return ok({
       serviceId: parsed.data.serviceId,
@@ -77,14 +81,14 @@ export async function POST(request: Request) {
           label: "COB status refresh",
           service: "irf",
           method: "GET",
-          path: "/irf-provider-container/api/v2.2.0/system/metrics/closeOfBusiness/status",
+          path: cobStatusPath,
           responseBody: cob.statusPayload
         }),
         traceStep({
           label: "COB stages refresh",
           service: "irf",
           method: "GET",
-          path: "/irf-provider-container/api/v2.2.0/system/metrics/closeOfBusiness/stages/status",
+          path: cobStagesPath,
           responseBody: cob.stagesPayload
         })
       ]

@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { appendAuditEntry } from "@/lib/server/audit-store";
+import { readCatalogs } from "@/lib/server/catalog-store";
 import { fail, ok } from "@/lib/server/http-response";
 import { HttpError } from "@/lib/server/http-client";
 import {
@@ -52,6 +53,11 @@ export async function POST(request: Request) {
 
     actor = parsed.data.actor;
     comment = parsed.data.comment;
+    const catalogs = await readCatalogs();
+    if (!catalogs.startTsmEnabled) {
+      return fail({ error: "CLOUD MODE: START.TSM disabled." }, 400);
+    }
+
     const execution = await executeTafjeeCommand(command);
     const responseSummary: UnknownRecord = {
       message: execution.message,

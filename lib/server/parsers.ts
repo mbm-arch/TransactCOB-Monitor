@@ -47,10 +47,39 @@ function getString(record: UnknownRecord, keys: string[]): string | undefined {
   for (const key of keys) {
     const value = record[key];
     if (typeof value === "string" && value.trim().length > 0) {
-      return value;
+      return value.trim();
     }
   }
   return undefined;
+}
+
+export type OfsFunctionalError = {
+  message: string;
+  ofsResponse: string;
+};
+
+export function parseOfsFunctionalError(payload: unknown): OfsFunctionalError | null {
+  const record = asRecord(payload);
+  const ofsResponse = getString(record, ["ofsResponse"]) ?? "";
+  const normalizedResponse = ofsResponse.trim();
+  const errorMatch = normalizedResponse.match(/^[A-Z0-9._-]+\/\/-1(?:\/|,|$)/i);
+  if (!errorMatch) {
+    return null;
+  }
+
+  const message = normalizedResponse
+    .slice(errorMatch[0].length)
+    .replace(/^[\s,/]+/, "")
+    .trim();
+
+  return {
+    message: message || "OFS returned functional error (-1).",
+    ofsResponse: normalizedResponse
+  };
+}
+
+export function isNoRecordsOfsResponse(value: string): boolean {
+  return /\bno records? (?:were )?found\b/i.test(value) || /\bno hay registros\b/i.test(value);
 }
 
 function getBooleanLike(record: UnknownRecord, keys: string[]): string | boolean | undefined {
@@ -307,6 +336,109 @@ export function parseNau(payload: unknown): NauResponse {
   };
 }
 
+function getHeaderIndex(headerKeys: string[], candidates: string[]): number {
+  return headerKeys.findIndex((key) => candidates.includes(key));
+}
+
+function extractMasterActivityId(value: string | undefined): string | null {
+  if (!value) {
+    return null;
+  }
+  const match = value.trim().match(/(AAACT[A-Z0-9]+)$/i);
+  return match?.[1]?.trim().toUpperCase() ?? null;
+}
+
+export function parseLocalUnauthRecords(payload: unknown): NauResponse {
+  const record = asRecord(payload);
+  const ofsError = parseOfsFunctionalError(record);
+  if (ofsError) {
+    throw new Error(ofsError.message);
+  }
+
+  const ofsResponse = getString(record, ["ofsResponse"]) ?? "";
+  if (!ofsResponse.trim() || isNoRecordsOfsResponse(ofsResponse)) {
+    return {
+      count: 0,
+      totalSize: 0,
+      pageSize: 0,
+      pageStart: 1,
+      status: "success",
+      items: [],
+      raw: {
+        ofsRequest: record.ofsRequest,
+        source: "LOCAL.UNAUTH.RECORDS",
+        message: "No hay registros para mostrar."
+      }
+    };
+  }
+
+  const trimmed = ofsResponse.trim();
+  const firstRowByComma = trimmed.indexOf(",\"");
+  const headerChunk = firstRowByComma >= 0 ? trimmed.slice(0, firstRowByComma) : trimmed;
+  const rowsChunk = firstRowByComma >= 0 ? trimmed.slice(firstRowByComma + 1) : "";
+  const headerKeys = headerChunk
+    .replace(/^,+/, "")
+    .split("/")
+    .map((segment) => segment.split("::")[0]?.trim().toUpperCase() ?? "")
+    .filter((segment) => segment.length > 0);
+
+  const indexes = {
+    arrangement: getHeaderIndex(headerKeys, ["ARRANGEMENT"]),
+    inputter: getHeaderIndex(headerKeys, ["INPUTTER"]),
+    date: getHeaderIndex(headerKeys, ["FECHA", "DATE"]),
+    id: getHeaderIndex(headerKeys, ["@ID", "ID"]),
+    activity: getHeaderIndex(headerKeys, ["ACTIVITY"]),
+    status: getHeaderIndex(headerKeys, ["RECORD.STATUS", "STATUS"]),
+    master: getHeaderIndex(headerKeys, ["F.MASTER", "MASTER"])
+  };
+
+  const items: NauItem[] = splitQuotedRows(rowsChunk)
+    .map((row, index) => {
+      const columns = parseQuotedColumns(row);
+      const id = (columns[indexes.id] ?? "").trim();
+      const masterValue = indexes.master >= 0 ? (columns[indexes.master] ?? "").trim() : "";
+      const masterActivityId = extractMasterActivityId(masterValue);
+      if (masterActivityId && id && masterActivityId !== id.toUpperCase()) {
+        return null;
+      }
+
+      const raw: UnknownRecord = {
+        arrangement: indexes.arrangement >= 0 ? (columns[indexes.arrangement] ?? "").trim() : undefined,
+        inputter: indexes.inputter >= 0 ? (columns[indexes.inputter] ?? "").trim() : undefined,
+        fecha: indexes.date >= 0 ? (columns[indexes.date] ?? "").trim() : undefined,
+        id,
+        activity: indexes.activity >= 0 ? (columns[indexes.activity] ?? "").trim() : undefined,
+        recordStatus: indexes.status >= 0 ? (columns[indexes.status] ?? "").trim() : undefined
+      };
+
+      const item: NauItem = {
+        id: id || `NAU-${index + 1}`,
+        arrangementId: typeof raw.arrangement === "string" ? raw.arrangement : undefined,
+        inputter: typeof raw.inputter === "string" ? raw.inputter : undefined,
+        date: typeof raw.fecha === "string" ? raw.fecha : undefined,
+        arrangementActivity: id || undefined,
+        activityName: typeof raw.activity === "string" ? raw.activity : undefined,
+        status: typeof raw.recordStatus === "string" ? raw.recordStatus : undefined,
+        raw
+      };
+      return item;
+    })
+    .filter((item): item is NauItem => item !== null);
+
+  return {
+    count: items.length,
+    totalSize: items.length,
+    pageSize: items.length,
+    pageStart: 1,
+    status: "success",
+    items,
+    raw: {
+      ofsRequest: record.ofsRequest,
+      source: "LOCAL.UNAUTH.RECORDS"
+    }
+  };
+}
+
 function splitQuotedRows(rowsChunk: string): string[] {
   if (!rowsChunk.trim()) {
     return [];
@@ -366,10 +498,14 @@ type LocalAgentStatusParseResult = {
 export function parseLocalAgentStatus(payload: unknown): LocalAgentStatusParseResult {
   const record = asRecord(payload);
   const ofsResponse = getString(record, ["ofsResponse"]) ?? "";
-  if (!ofsResponse.trim()) {
+  if (!ofsResponse.trim() || isNoRecordsOfsResponse(ofsResponse)) {
     return {
       items: [],
-      raw: record
+      raw: {
+        ofsRequest: record.ofsRequest,
+        source: "LOCAL.AGENT.STATUS",
+        message: "No hay registros para mostrar."
+      }
     };
   }
 
@@ -413,10 +549,7 @@ export function parseLocalAgentStatus(payload: unknown): LocalAgentStatusParseRe
       const lastContact =
         columns[lastContactIndex >= 0 ? lastContactIndex : fallbackIndexes.lastContact] ?? "";
 
-      const normalizedCurrentService = currentService.trim();
-      const normalizedLastMessage = lastMessage.trim();
-      const normalizedLastContact = lastContact.trim();
-      if (!normalizedCurrentService && !normalizedLastMessage && !normalizedLastContact) {
+      if (!currentService && !lastMessage && !lastContact) {
         return null;
       }
 
@@ -427,14 +560,14 @@ export function parseLocalAgentStatus(payload: unknown): LocalAgentStatusParseRe
           columns
         }
       };
-      if (normalizedCurrentService) {
-        item.currentService = truncateMax(normalizedCurrentService, AGENT_STATUS_MAX_CURRENT_SERVICE);
+      if (currentService) {
+        item.currentService = truncateMax(currentService, AGENT_STATUS_MAX_CURRENT_SERVICE);
       }
-      if (normalizedLastMessage) {
-        item.lastMessage = truncateMax(normalizedLastMessage, AGENT_STATUS_MAX_LAST_MESSAGE);
+      if (lastMessage) {
+        item.lastMessage = truncateMax(lastMessage, AGENT_STATUS_MAX_LAST_MESSAGE);
       }
-      if (normalizedLastContact) {
-        item.lastContact = truncateMax(normalizedLastContact, AGENT_STATUS_MAX_LAST_CONTACT);
+      if (lastContact) {
+        item.lastContact = truncateMax(lastContact, AGENT_STATUS_MAX_LAST_CONTACT);
       }
       return item;
     })
@@ -448,33 +581,92 @@ export function parseLocalAgentStatus(payload: unknown): LocalAgentStatusParseRe
 
 export function parseTsaLiveStatus(payload: unknown, fallbackServiceId: string): TsaLiveStatus {
   const record = asRecord(payload);
-  const bodyRows = asArray(record.body);
-  const candidate = bodyRows.length > 0 ? asRecord(bodyRows[0]) : record;
+  const rows = asArray(record.body);
+  const bodyRecord = asRecord(record.body);
+  const candidate =
+    rows.length > 0 ? asRecord(rows[0]) : Object.keys(bodyRecord).length > 0 ? bodyRecord : record;
 
   const serviceId =
-    getString(candidate, ["serviceId", "service", "id"]) ??
-    getString(record, ["serviceId", "service", "id"]) ??
-    fallbackServiceId;
-  const serviceControl = getString(candidate, ["serviceControl", "control", "status"]);
-  const jobLastStartedAt = getString(candidate, ["jobLastStartedAt", "lastStartedAt"]);
-  const jobLastStoppedAt = getString(candidate, ["jobLastStoppedAt", "lastStoppedAt"]);
+    getString(candidate, ["serviceId", "SERVICE.ID", "service", "SERVICE", "id", "ID"]) ?? fallbackServiceId;
+  const serviceControl = getString(candidate, [
+    "instruction",
+    "INSTRUCTION",
+    "serviceControl",
+    "SERVICE.CONTROL",
+    "control",
+    "CONTROL",
+    "status",
+    "STATUS"
+  ]);
+  const jobLastStartedAt = getString(candidate, [
+    "jobLastStartedAt",
+    "JOB.LAST.STARTED.AT",
+    "lastStartedAt",
+    "LAST.STARTED.AT",
+    "startTime",
+    "START.TIME"
+  ]);
+  const jobLastStoppedAt = getString(candidate, [
+    "jobLastStoppedAt",
+    "JOB.LAST.STOPPED.AT",
+    "lastStoppedAt",
+    "LAST.STOPPED.AT",
+    "stopTime",
+    "STOP.TIME",
+    "endTime",
+    "END.TIME"
+  ]);
 
   const workloadProfileIds: string[] = [];
-  const directWorkloadProfileId = getString(candidate, ["workloadProfileId"]);
+  const directWorkloadProfileId = getString(candidate, [
+    "workloadProfileId",
+    "WORKLOAD.PROFILE.ID",
+    "workloadProfile",
+    "WORKLOAD.PROFILE",
+    "workProfileId",
+    "WORK.PROFILE.ID",
+    "workProfile",
+    "WORK.PROFILE",
+    "workloadProfileName",
+    "WORKLOAD.PROFILE.NAME",
+    "profileId",
+    "PROFILE.ID",
+    "profile",
+    "PROFILE"
+  ]);
   if (directWorkloadProfileId) {
     workloadProfileIds.push(directWorkloadProfileId);
   }
 
-  const serverDetails = asArray(candidate.serverDetails);
-  for (const entry of serverDetails) {
-    const profileId = getString(asRecord(entry), ["workloadProfileId"]);
+  const serverDetails = asArray(candidate.serverDetails).length > 0
+    ? asArray(candidate.serverDetails)
+    : asArray(candidate["SERVER.DETAILS"]);
+  const jobDetails = asArray(candidate.jobs).length > 0 ? asArray(candidate.jobs) : asArray(candidate["JOBS"]);
+  for (const entry of [...serverDetails, ...jobDetails]) {
+    const profileId = getString(asRecord(entry), [
+      "workloadProfileId",
+      "WORKLOAD.PROFILE.ID",
+      "workloadProfile",
+      "WORKLOAD.PROFILE",
+      "workProfileId",
+      "WORK.PROFILE.ID",
+      "workProfile",
+      "WORK.PROFILE",
+      "workloadProfileName",
+      "WORKLOAD.PROFILE.NAME",
+      "profileId",
+      "PROFILE.ID",
+      "profile",
+      "PROFILE"
+    ]);
     if (profileId && !workloadProfileIds.includes(profileId)) {
       workloadProfileIds.push(profileId);
     }
   }
 
+  const hasPayloadRecord = rows.length > 0 || Object.keys(bodyRecord).length > 0;
   const hasOperationalData = Boolean(
-    serviceControl || jobLastStartedAt || jobLastStoppedAt || workloadProfileIds.length > 0
+    serviceControl || jobLastStartedAt || jobLastStoppedAt || workloadProfileIds.length > 0 || hasPayloadRecord
   );
 
   return {

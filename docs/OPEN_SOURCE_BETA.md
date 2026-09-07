@@ -9,7 +9,7 @@ Provide a public beta that teams can run, validate, and extend, while allowing o
 - Source code for monitor UI and proxy routes
 - Local scripts for start/stop and setup
 - Demo mode and baseline configuration
-- Unit tests for core parsing and date logic
+- Lint/build-ready source structure for local validation
 
 ## Out Of Scope For Community Beta
 

@@ -1,5 +1,6 @@
 import { getDates } from "@/lib/server/transact-service";
 import { fail, fromCaught, ok } from "@/lib/server/http-response";
+import { resolveIrfPath } from "@/lib/server/irf-api-resolver";
 import { traceStep } from "@/lib/server/trace";
 
 export const runtime = "nodejs";
@@ -38,7 +39,7 @@ export async function GET(_request: Request, context: Params) {
         502
       );
     }
-    const path = `/irf-provider-container/api/v1.0.0/reference/dates/${encodeURIComponent(companyId)}`;
+    const path = await resolveIrfPath("dates", { companyId });
     return ok({
       ...payload,
       _trace: [

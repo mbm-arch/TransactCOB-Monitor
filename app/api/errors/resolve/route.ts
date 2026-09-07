@@ -4,17 +4,23 @@ import { appendAuditEntry } from "@/lib/server/audit-store";
 import { HttpError } from "@/lib/server/http-client";
 import { buildErrorResolveRequestBody, resolveError } from "@/lib/server/transact-service";
 import { fail, fromCaught, ok } from "@/lib/server/http-response";
+import { resolveIrfPath } from "@/lib/server/irf-api-resolver";
 import { traceStep } from "@/lib/server/trace";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+const MAX_BULK_ITEMS = 25;
+const MAX_ID_LENGTH = 160;
+const MAX_ACTOR_LENGTH = 80;
+const MAX_COMMENT_LENGTH = 500;
+
 const bodySchema = z.object({
-  errorDetailIds: z.array(z.string().min(1)).min(1),
-  errorDetailCounts: z.record(z.coerce.number().int().min(1)).optional(),
-  dateResolved: z.string().min(8),
-  actor: z.string().min(1),
-  comment: z.string().min(3)
+  errorDetailIds: z.array(z.string().trim().min(1).max(MAX_ID_LENGTH)).min(1).max(MAX_BULK_ITEMS),
+  errorDetailCounts: z.record(z.coerce.number().int().min(1).max(100)).optional(),
+  dateResolved: z.string().trim().regex(/^(\d{4}-\d{2}-\d{2}|\d{8})$/, "dateResolved must be YYYY-MM-DD or YYYYMMDD."),
+  actor: z.string().trim().min(1).max(MAX_ACTOR_LENGTH),
+  comment: z.string().trim().min(3).max(MAX_COMMENT_LENGTH)
 });
 
 export async function POST(request: Request) {
@@ -39,6 +45,10 @@ export async function POST(request: Request) {
           parsed.data.dateResolved,
           requestedFatalErrorCount
         );
+        const [detailPath, resolvePath] = await Promise.all([
+          resolveIrfPath("eodErrorMessages", { companyId: errorDetailId }),
+          resolveIrfPath("eodErrorMessagesUpdate", { errorDetailId })
+        ]);
         await appendAuditEntry({
           domain: "ERRORS",
           action: "BULK_PUT_ERROR_DATE_RESOLVED",
@@ -56,9 +66,7 @@ export async function POST(request: Request) {
               label: "EB.EOD.ERROR detail before PUT",
               service: "irf",
               method: "GET",
-              path: `/irf-provider-container/api/v2.2.0/system/companies/${encodeURIComponent(
-                errorDetailId
-              )}/errorMessages`,
+              path: detailPath,
               responseBody: result.detailPayload
             })
           );
@@ -68,9 +76,7 @@ export async function POST(request: Request) {
             label: "EB.EOD.ERROR resolve",
             service: "irf",
             method: "PUT",
-            path: `/irf-provider-container/api/v2.2.0/system/companies/${encodeURIComponent(
-              errorDetailId
-            )}/errorMessages`,
+            path: resolvePath,
             requestBody: result.requestBody,
             responseBody: result.response
           })
@@ -102,8 +108,7 @@ export async function POST(request: Request) {
           errorDetailId,
           ok: false,
           status,
-          error: message,
-          details: error instanceof HttpError ? error.payload : undefined
+          error: message
         });
       }
     }
@@ -118,7 +123,10 @@ export async function POST(request: Request) {
           label: "Bulk resolve aggregator",
           service: "irf",
           method: "PUT",
-          path: "/irf-provider-container/api/v2.2.0/system/companies/{errorDetailId}/errorMessages",
+          path: (await resolveIrfPath("eodErrorMessagesUpdate", { errorDetailId: "{errorDetailId}" })).replace(
+            "%7BerrorDetailId%7D",
+            "{errorDetailId}"
+          ),
           url: "{dynamic-per-errorDetailId}"
         }
       ]

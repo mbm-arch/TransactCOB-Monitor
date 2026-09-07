@@ -250,6 +250,13 @@ export const demoHealth = (): HealthResponse => ({
       message: "OK (v1.0.0)"
     },
     {
+      name: "GET /irf-provider-container/api/v{version}/reference/companies",
+      ok: true,
+      latencyMs: 35,
+      status: 200,
+      message: "OK (v2.1.0)"
+    },
+    {
       name: "GET /irf-provider-container/api/v{version}/system/companies/{companyId}/errorMessages",
       ok: true,
       latencyMs: 35,
@@ -264,11 +271,11 @@ export const demoHealth = (): HealthResponse => ({
       message: "OK (v2.2.0)"
     },
     {
-      name: "GET /irf-provider-container/api/v{version}/holdings/accounts/unapprovedAAActivites",
+      name: "POST /TAFJRestServices/resources/ofs (LOCAL.UNAUTH.RECORDS)",
       ok: true,
       latencyMs: 35,
       status: 200,
-      message: "OK (v1.0.0)"
+      message: "OK"
     },
     {
       name: "GET /irf-provider-container/api/v{version}/system/services/{serviceId}",
